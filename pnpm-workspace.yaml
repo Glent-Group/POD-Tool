@@ -1,0 +1,9 @@
+# Only install versions released at least two weeks ago (minutes).
+minimumReleaseAge: 20160
+
+# glent ships ESLint 9; the airbnb configs it loads still ask for ESLint 7 or 8.
+peerDependencyRules:
+  allowedVersions:
+    eslint-config-airbnb>eslint: '9'
+    eslint-config-airbnb-base>eslint: '9'
+    eslint-config-airbnb>eslint-plugin-react-hooks: '7'

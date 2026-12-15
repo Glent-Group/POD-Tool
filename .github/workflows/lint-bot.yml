@@ -1,0 +1,88 @@
+# Written by glent. Don't edit: change glent, then run
+# `pnpm glent init --refresh` on a branch to update this file.
+name: Lint bot
+
+# On PRs only: tidy the changed files and commit the fixes (no model);
+# if lint is still worse, one agent run paid by the PR author
+# (guidelines/REFACTORING.md A.4; proposal 0001). Loop guards: commits only
+# on a diff, skips runs the bot started, pushes with the GitHub App token,
+# one run per PR at a time, and never skips CI on its own commits.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: lint-bot-${{ github.head_ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  fix:
+    if: github.actor != 'glent-bot[bot]' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      AUTHOR: ${{ github.event.pull_request.user.login }}
+      GLENT_BOT_USER_ID: ${{ vars.GLENT_BOT_USER_ID }}
+    steps:
+      - id: bot
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.GLENT_BOT_APP_ID }}
+          private-key: ${{ secrets.GLENT_BOT_KEY }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.head_ref }}
+          token: ${{ steps.bot.outputs.token }}
+      # glent is installed from a private repo: GLENT_READ_TOKEN is a
+      # fine-grained token with read access to it.
+      - name: Allow installing glent
+        run: |
+          git config --global url."https://x-access-token:${{ secrets.GLENT_READ_TOKEN }}@github.com/".insteadOf "ssh://git@github.com/"
+          git config --global --add url."https://x-access-token:${{ secrets.GLENT_READ_TOKEN }}@github.com/".insteadOf "git@github.com:"
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Lint bot
+        run: pnpm glent bot --base ${{ github.event.pull_request.base.sha }}
+      - id: ratchet
+        continue-on-error: true
+        run: pnpm glent ratchet --base ${{ github.event.pull_request.base.sha }}
+      - id: agent
+        if: steps.ratchet.outcome == 'failure'
+        run: pnpm glent agent-setup --login "$AUTHOR" --base ${{ github.event.pull_request.base.sha }}
+        env:
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+      - if: steps.agent.outputs.run == 'true'
+        name: Install Claude Code
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash -s 2.1.89
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - if: steps.agent.outputs.run == 'true'
+        name: Agent fixes lint
+        run: |
+          pnpm glent agent-prompt --task fix-lint | claude -p "Follow the instructions on stdin." \
+            --permission-mode dontAsk \
+            --allowedTools "Read,Grep,Glob,Edit,Write,Bash(pnpm glent *),Bash(pnpm run test *),Bash(pnpm test *)" \
+            --disallowedTools "Bash(git *)" \
+            --max-turns 40 \
+            --settings '{"attribution":{"commit":"","pr":""},"includeGitInstructions":false}'
+          pnpm glent agent-commit --login "$AUTHOR" --task fix-lint --message "style: fix lint the bot could not"
+          git push -q origin HEAD
+      - if: steps.agent.outputs.reason == 'no-token'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ steps.bot.outputs.token }}
+          script: |
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: context.issue.number,
+              body: 'Lint still needs fixing, but @' + process.env.AUTHOR + ' has no Claude token set up for CI agent runs. '
+                + 'Send yours to an admin (see guidelines/AWS-SETUP.md, Secrets).',
+            });

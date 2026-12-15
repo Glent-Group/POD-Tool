@@ -1,0 +1,127 @@
+# Written by glent. Don't edit: change glent, then run
+# `pnpm glent init --refresh` on a branch to update this file.
+name: Agent
+
+# On request: a collaborator comments "/glent fix-lint" on a PR, or
+# "/glent refactor <area> phase-<0-2>" anywhere. Paid by the commenter's
+# own Claude account; commits are theirs (proposal 0001).
+on:
+  issue_comment:
+    types: [created]
+
+jobs:
+  run:
+    if: startsWith(github.event.comment.body, '/glent ') && contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      COMMENTER: ${{ github.event.comment.user.login }}
+      NUMBER: ${{ github.event.issue.number }}
+    steps:
+      - id: bot
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.GLENT_BOT_APP_ID }}
+          private-key: ${{ secrets.GLENT_BOT_KEY }}
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ steps.bot.outputs.token }}
+      # glent is installed from a private repo: GLENT_READ_TOKEN is a
+      # fine-grained token with read access to it.
+      - name: Allow installing glent
+        run: |
+          git config --global url."https://x-access-token:${{ secrets.GLENT_READ_TOKEN }}@github.com/".insteadOf "ssh://git@github.com/"
+          git config --global --add url."https://x-access-token:${{ secrets.GLENT_READ_TOKEN }}@github.com/".insteadOf "git@github.com:"
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - id: command
+        run: pnpm glent agent-command
+        env:
+          COMMENT: ${{ github.event.comment.body }}
+      - id: pr
+        if: steps.command.outputs.task == 'fix-lint'
+        name: Find the PR branch
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ steps.bot.outputs.token }}
+          script: |
+            const { data } = await github.rest.pulls.get({ ...context.repo, pull_number: context.issue.number });
+            core.setOutput('head', data.head.ref);
+      - name: Check out the branch to work on
+        if: steps.command.outputs.task != 'none'
+        run: |
+          if [ "$TASK" = fix-lint ]; then
+            git checkout "$HEAD_BRANCH"
+          else
+            git checkout "$BRANCH" 2>/dev/null || git checkout -b "$BRANCH"
+          fi
+        env:
+          TASK: ${{ steps.command.outputs.task }}
+          BRANCH: ${{ steps.command.outputs.branch }}
+          HEAD_BRANCH: ${{ steps.pr.outputs.head }}
+      - id: agent
+        if: steps.command.outputs.task != 'none'
+        run: pnpm glent agent-setup --login "$COMMENTER" --base origin/${{ github.event.repository.default_branch }}
+        env:
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+      - if: steps.agent.outputs.run == 'true'
+        name: Install Claude Code
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash -s 2.1.89
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - if: steps.agent.outputs.run == 'true'
+        name: Agent run
+        run: |
+          pnpm glent agent-prompt --task "$TASK" --area "$AREA" --phase "$PHASE" | claude -p "Follow the instructions on stdin." \
+            --permission-mode dontAsk \
+            --allowedTools "Read,Grep,Glob,Edit,Write,Bash(pnpm glent *),Bash(pnpm run test *),Bash(pnpm test *)" \
+            --disallowedTools "Bash(git *)" \
+            --max-turns 40 \
+            --settings '{"attribution":{"commit":"","pr":""},"includeGitInstructions":false}'
+          pnpm glent agent-commit --login "$COMMENTER" --task "$TASK" --message "$TITLE"
+          git push -q -u origin HEAD
+        env:
+          TASK: ${{ steps.command.outputs.task }}
+          AREA: ${{ steps.command.outputs.area }}
+          PHASE: ${{ steps.command.outputs.phase }}
+          BRANCH: ${{ steps.command.outputs.branch }}
+          TITLE: ${{ steps.command.outputs.title }}
+      - if: steps.agent.outputs.run == 'true' && steps.command.outputs.task == 'refactor'
+        name: Open the phase PR if there is none
+        uses: actions/github-script@v7
+        env:
+          BRANCH: ${{ steps.command.outputs.branch }}
+          TITLE: ${{ steps.command.outputs.title }}
+          BASE: ${{ github.event.repository.default_branch }}
+        with:
+          github-token: ${{ steps.bot.outputs.token }}
+          script: |
+            const head = context.repo.owner + ':' + process.env.BRANCH;
+            const { data } = await github.rest.pulls.list({ ...context.repo, head, state: 'open' });
+            if (data.length === 0) {
+              await github.rest.pulls.create({
+                ...context.repo,
+                head: process.env.BRANCH,
+                base: process.env.BASE,
+                title: process.env.TITLE,
+                body: 'Started by @' + process.env.COMMENTER + ' with a /glent comment.',
+              });
+            }
+      - if: steps.agent.outputs.run == 'false'
+        uses: actions/github-script@v7
+        env:
+          REASON: ${{ steps.agent.outputs.reason }}
+        with:
+          github-token: ${{ steps.bot.outputs.token }}
+          script: |
+            await github.rest.issues.createComment({
+              ...context.repo,
+              issue_number: context.issue.number,
+              body: 'Not run: ' + process.env.REASON + '. '
+                + '(no-token: send your Claude token to an admin, see guidelines/AWS-SETUP.md, Secrets.)',
+            });
