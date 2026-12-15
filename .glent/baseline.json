@@ -1,0 +1,15 @@
+{
+  "js": [],
+  "python": [
+    "main.py",
+    "pdf_renamer.py",
+    "ruskon_extract.py",
+    "sharepoint_browser_test.py",
+    "sharepoint_config.py",
+    "sharepoint_mapping.py",
+    "sharepoint_test.py",
+    "sharepoint_upload.py",
+    "site_config.py",
+    "suppliers.py"
+  ]
+}

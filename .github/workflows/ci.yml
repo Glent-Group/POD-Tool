@@ -1,0 +1,150 @@
+# Written by glent. Don't edit: change glent, then run
+# `pnpm glent init --refresh` on a branch to update this file.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  setup:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - id: read
+        name: Check the glent read token
+        continue-on-error: true
+        run: |
+          test -n "$TOKEN" || { echo "::error::GLENT_READ_TOKEN is not set"; exit 1; }
+          git ls-remote "https://x-access-token:$TOKEN@github.com/Glent-Group/glent-code.git" HEAD > /dev/null
+        env:
+          TOKEN: ${{ secrets.GLENT_READ_TOKEN }}
+      - id: bot
+        name: Check the glent-bot App
+        continue-on-error: true
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ vars.GLENT_BOT_APP_ID }}
+          private-key: ${{ secrets.GLENT_BOT_KEY }}
+      - if: always()
+        name: Report what is missing
+        uses: actions/github-script@v7
+        env:
+          READ: ${{ steps.read.outcome }}
+          BOT: ${{ steps.bot.outcome }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          AUTHOR_TYPE: ${{ github.event.pull_request.user.type }}
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+        with:
+          script: |
+            const secretNameFor = (login) => `CLAUDE_TOKEN_${login.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
+            const setupProblems = ({
+              read, bot, author, authorType, secrets,
+            }) => [
+              ...(read === 'success' ? [] : [{
+                blocking: true,
+                text: 'GLENT_READ_TOKEN is missing or no longer works, so CI can\'t install glent. '
+                  + 'An admin sets it (guidelines/AWS-SETUP.md, Secrets).',
+              }]),
+              ...(bot === 'success' ? [] : [{
+                blocking: false,
+                text: 'The glent-bot App isn\'t set up here (GLENT_BOT_APP_ID variable, GLENT_BOT_KEY secret), '
+                  + 'so the lint bot can\'t fix lint. An admin sets it up (guidelines/AWS-SETUP.md, The glent-bot GitHub App).',
+              }]),
+              ...(authorType === 'Bot' || secrets[secretNameFor(author)] ? [] : [{
+                blocking: false,
+                text: `@${author} has no Claude token (${secretNameFor(author)}), so agent runs on this PR won't start. `
+                  + 'Send yours to an admin over a private channel (guidelines/AWS-SETUP.md, Secrets).',
+              }]),
+            ];
+            const problems = setupProblems({
+              read: process.env.READ,
+              bot: process.env.BOT,
+              author: process.env.AUTHOR,
+              authorType: process.env.AUTHOR_TYPE,
+              secrets: JSON.parse(process.env.SECRETS_JSON),
+            });
+            const marker = '<!-- glent-setup -->';
+            const issue_number = context.issue.number;
+            const comments = await github.paginate(github.rest.issues.listComments, { ...context.repo, issue_number });
+            const old = comments.find((comment) => comment.body.startsWith(marker));
+            const body = [marker, '**Setup needed**', '', ...problems.map(({ text }) => '- ' + text)].join('\n');
+            if (problems.length === 0) {
+              if (old) await github.rest.issues.deleteComment({ ...context.repo, comment_id: old.id });
+            } else if (!old) {
+              await github.rest.issues.createComment({ ...context.repo, issue_number, body });
+            } else if (old.body !== body) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: old.id, body });
+            }
+            problems.forEach(({ blocking, text }) => (blocking ? core.setFailed(text) : core.warning(text)));
+
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # glent is installed from a private repo: GLENT_READ_TOKEN is a
+      # fine-grained token with read access to it.
+      - name: Allow installing glent
+        run: |
+          git config --global url."https://x-access-token:${{ secrets.GLENT_READ_TOKEN }}@github.com/".insteadOf "ssh://git@github.com/"
+          git config --global --add url."https://x-access-token:${{ secrets.GLENT_READ_TOKEN }}@github.com/".insteadOf "git@github.com:"
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm glent ci
+        env:
+          TURBO_BASE_REF: ${{ github.event.pull_request.base.sha || github.event.before }}
+
+  # Refactor branches: the phase rules on the whole PR, its title, and labels.
+  phase:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # glent is installed from a private repo: GLENT_READ_TOKEN is a
+      # fine-grained token with read access to it.
+      - name: Allow installing glent
+        run: |
+          git config --global url."https://x-access-token:${{ secrets.GLENT_READ_TOKEN }}@github.com/".insteadOf "ssh://git@github.com/"
+          git config --global --add url."https://x-access-token:${{ secrets.GLENT_READ_TOKEN }}@github.com/".insteadOf "git@github.com:"
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - id: phase
+        run: |
+          pnpm glent phase-check --base ${{ github.event.pull_request.base.sha }} --branch "$BRANCH" --title "$PR_TITLE" | tee phase.txt
+          echo "labels=$(sed -n 's/^glent: labels: //p' phase.txt)" >> "$GITHUB_OUTPUT"
+        env:
+          BRANCH: ${{ github.head_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+      - if: always() && steps.phase.outputs.labels != ''
+        name: Label the PR
+        uses: actions/github-script@v7
+        env:
+          LABELS: ${{ steps.phase.outputs.labels }}
+        with:
+          script: |
+            const labels = process.env.LABELS.split(',');
+            for (const name of labels) {
+              await github.rest.issues.createLabel({ ...context.repo, name }).catch(() => {});
+            }
+            await github.rest.issues.addLabels({ ...context.repo, issue_number: context.issue.number, labels });
